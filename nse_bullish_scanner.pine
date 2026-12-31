@@ -1,0 +1,449 @@
+//@version=6
+indicator("NSE Bullish Swing Scanner", "NSE-BullScan", overlay = true, max_bars_back = 500, max_labels_count = 200)
+
+// ───────── INPUTS ─────────
+gT = "Trend and momentum"
+rsiLen     = input.int(14, "RSI length", group = gT)
+rsiMax     = input.float(80, "Reject RSI above", group = gT)
+adxMin     = input.float(20, "Minimum ADX", group = gT)
+maxExt     = input.float(10, "Max % above 20 EMA", group = gT)
+gV = "Volume and liquidity"
+volMin     = input.float(1.5, "Minimum volume ratio", group = gV)
+minTurn    = input.float(10, "Minimum 20D avg turnover (₹ crore)", group = gV)
+delivPct   = input.float(0, "Delivery % (manual, 0 = unknown)", group = gV)
+gS = "Structure"
+pvL        = input.int(5, "Pivot left bars", minval = 2, group = gS)
+pvR        = input.int(5, "Pivot right bars", minval = 2, group = gS)
+tol        = input.float(3.0, "Level tolerance %", group = gS) / 100
+gR = "Risk"
+atrMult    = input.float(1.5, "ATR stop multiple", group = gR)
+trailMult  = input.float(2.5, "ATR trailing multiple", group = gR)
+maxRisk    = input.float(8, "Max risk %", group = gR)
+minRoom    = input.float(1.5, "Min room to resistance (R)", group = gR)
+buyScore   = input.int(80, "BUY score", group = gR)
+watchScore = input.int(65, "WATCH score", group = gR)
+gM = "Market filters"
+benchSym   = input.symbol("NSE:NIFTY", "Benchmark", group = gM)
+sectorSym  = input.symbol("NSE:CNX500", "Sector index (set per stock)", group = gM)
+useMkt     = input.bool(true, "Require Nifty above its 50 EMA", group = gM)
+useWeekly  = input.bool(true, "Require weekly uptrend", group = gM)
+rsLen      = input.int(63, "Relative strength lookback", group = gM)
+showDash   = input.bool(true, "Show dashboard")
+
+if not timeframe.isdaily
+    runtime.error("Use this script on the Daily (1D) chart.")
+
+// ───────── INDICATORS ─────────
+e20 = ta.ema(close, 20)
+e50 = ta.ema(close, 50)
+e100 = ta.ema(close, 100)
+e200 = ta.ema(close, 200)
+rsi = ta.rsi(close, rsiLen)
+atr = ta.atr(14)
+[diP, diM, adx] = ta.dmi(14, 14)
+avgVol = ta.sma(volume, 20)[1]
+volRatio = avgVol > 0 ? volume / avgVol : 0.0
+turnover = ta.sma(close * volume, 20) / 1e7
+obv = ta.obv
+obvEma = ta.ema(obv, 20)
+accum = obv > obvEma
+dryUp = ta.sma(volume, 5)[1] < avgVol
+
+// ───────── HIGHER TIMEFRAME AND MARKET (no repaint) ─────────
+[wClose, wEma] = request.security(syminfo.tickerid, "W", [close[1], ta.ema(close, 20)[1]], lookahead = barmerge.lookahead_on)
+[pwh, pwl] = request.security(syminfo.tickerid, "W", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[pmh, pml] = request.security(syminfo.tickerid, "M", [high[1], low[1]], lookahead = barmerge.lookahead_on)
+[bClose, bEma] = request.security(benchSym, "D", [close, ta.ema(close, 50)])
+sClose = request.security(sectorSym, "D", close)
+
+stockRet = close / close[rsLen] - 1
+benchRet = bClose / bClose[rsLen] - 1
+sectRet = sClose / sClose[rsLen] - 1
+rsVsNifty = (stockRet - benchRet) * 100
+sectorRS = (sectRet - benchRet) * 100
+mktOk = not useMkt or bClose > bEma
+weeklyOk = not useWeekly or wClose > wEma
+
+// ───────── CONFIRMED PIVOTS ─────────
+var phP = array.new_float()
+var phB = array.new_int()
+var plP = array.new_float()
+var plB = array.new_int()
+var plR = array.new_float()
+ph = ta.pivothigh(high, pvL, pvR)
+pl = ta.pivotlow(low, pvL, pvR)
+bool bullDivNow = false
+
+if barstate.isconfirmed and not na(ph)
+    array.unshift(phP, ph)
+    array.unshift(phB, bar_index - pvR)
+    if array.size(phP) > 6
+        array.pop(phP)
+        array.pop(phB)
+if barstate.isconfirmed and not na(pl)
+    if array.size(plP) > 0
+        bullDivNow := pl < array.get(plP, 0) and rsi[pvR] > array.get(plR, 0)
+    array.unshift(plP, pl)
+    array.unshift(plB, bar_index - pvR)
+    array.unshift(plR, rsi[pvR])
+    if array.size(plP) > 6
+        array.pop(plP)
+        array.pop(plB)
+        array.pop(plR)
+
+divBars = ta.barssince(bullDivNow)
+rsiDiv = not na(divBars) and divBars <= 10
+
+highBetween(int fromBar, int toBar) =>
+    float m = na
+    int a = math.min(bar_index - toBar, 490)
+    int b = math.min(bar_index - fromBar, 490)
+    for i = a to b
+        m := na(m) ? high[i] : math.max(m, high[i])
+    m
+
+// ───────── CHART PATTERNS ─────────
+bool dblBot = false
+bool triBot = false
+bool invHS = false
+bool wedge = false
+bool ascTri = false
+bool rect = false
+bool channel = false
+bool hhhl = false
+float patternLow = na
+prevClose = close[1]
+bullBar = close > open
+
+if array.size(plP) >= 2 and array.size(phP) >= 2
+    l1 = array.get(plP, 0)
+    l2 = array.get(plP, 1)
+    b1 = array.get(plB, 0)
+    b2 = array.get(plB, 1)
+    h1 = array.get(phP, 0)
+    h2 = array.get(phP, 1)
+    hb1 = array.get(phB, 0)
+    hb2 = array.get(phB, 1)
+    hhhl := h1 > h2 and l1 > l2
+    if math.abs(l1 / l2 - 1) <= tol and b1 - b2 >= 10 and bar_index - b2 <= 150
+        neck = highBetween(b2, b1)
+        if close > neck and prevClose <= neck
+            dblBot := true
+            patternLow := math.min(l1, l2)
+    slopeH = (h1 - h2) / math.max(hb1 - hb2, 1)
+    slopeL = (l1 - l2) / math.max(b1 - b2, 1)
+    upper = h1 + slopeH * (bar_index - hb1)
+    upperPrev = h1 + slopeH * (bar_index - 1 - hb1)
+    recent = bar_index - math.min(b2, hb2) <= 120
+    if recent and h1 < h2 and l1 < l2 and slopeH < slopeL and close > upper and prevClose <= upperPrev
+        wedge := true
+        patternLow := l1
+    flatTop = math.abs(h1 / h2 - 1) <= tol / 2
+    top = math.max(h1, h2)
+    brkTop = close > top and prevClose <= top
+    if recent and flatTop and l1 > l2 * (1 + tol / 2) and brkTop
+        ascTri := true
+        patternLow := l1
+    if recent and flatTop and math.abs(l1 / l2 - 1) <= tol / 2 and brkTop
+        rect := true
+        patternLow := math.min(l1, l2)
+    lower = l1 + slopeL * (bar_index - b1)
+    if recent and hhhl and slopeL > 0 and math.abs(slopeH - slopeL) <= 0.35 * math.abs(slopeL) and upper > lower
+        channel := bullBar and close > lower and close < lower + (upper - lower) / 3
+
+if array.size(plP) >= 3
+    a1 = array.get(plP, 0)
+    a2 = array.get(plP, 1)
+    a3 = array.get(plP, 2)
+    c1 = array.get(plB, 0)
+    c3 = array.get(plB, 2)
+    if bar_index - c3 <= 200
+        neck3 = highBetween(c3, c1)
+        brk3 = close > neck3 and prevClose <= neck3
+        lo3 = math.min(a1, a2, a3)
+        triBot := brk3 and math.max(a1, a2, a3) / lo3 - 1 <= tol
+        invHS := brk3 and a2 < a1 * (1 - tol) and a2 < a3 * (1 - tol) and math.abs(a1 / a3 - 1) <= tol * 2
+        if triBot or invHS
+            patternLow := lo3
+
+// Flag and pennant: strong pole, short tight pause, breakout
+poleRet = close[8] / close[18] - 1
+flagHi = ta.highest(high, 7)[1]
+flagLo = ta.lowest(low, 7)[1]
+poleHi = ta.highest(high, 12)[7]
+poleLo = ta.lowest(low, 12)[7]
+tight = poleHi > poleLo and (flagHi - flagLo) < 0.5 * (poleHi - poleLo) and flagLo > poleLo + 0.5 * (poleHi - poleLo)
+r1 = ta.highest(high, 3)[4] - ta.lowest(low, 3)[4]
+r2 = ta.highest(high, 3)[1] - ta.lowest(low, 3)[1]
+flagBrk = poleRet >= 0.08 and tight and close > flagHi
+pennant = flagBrk and r2 < r1 * 0.7
+flag = flagBrk and not pennant
+
+// Rounding bottom and cup with handle
+leftRim = ta.highest(high, 20)[60]
+midLow = ta.lowest(low, 40)[20]
+rightRim = ta.highest(high, 20)[1]
+leftAvg = ta.sma(close, 20)[60]
+midAvg = ta.sma(close, 20)[30]
+rightAvg = ta.sma(close, 20)[1]
+rim = math.max(leftRim, rightRim)
+rounding = midAvg < leftAvg * 0.95 and midAvg < rightAvg * 0.95 and midLow < rim * 0.88 and close > rim and prevClose <= rim
+
+cupLeft = ta.highest(high, 25)[65]
+cupLow = ta.lowest(low, 55)[10]
+cupRight = ta.highest(high, 20)[10]
+handleLow = ta.lowest(low, 10)[1]
+handleHigh = ta.highest(high, 10)[1]
+cupDepth = cupRight - cupLow
+cupHandle = cupLow < cupLeft * 0.88 and math.abs(cupRight / cupLeft - 1) <= 0.05 and handleLow > cupRight - cupDepth * 0.5 and handleHigh <= cupRight * 1.01 and close > handleHigh and prevClose <= handleHigh
+
+// ───────── CANDLESTICK PATTERNS ─────────
+body = math.abs(close - open)
+rng = math.max(high - low, syminfo.mintick)
+upWick = high - math.max(open, close)
+dnWick = math.min(open, close) - low
+avgBody = ta.sma(body, 14)
+down1 = close[1] < close[6]
+down2 = close[2] < close[7]
+down3 = close[3] < close[8]
+
+engulf = down1 and close[1] < open[1] and bullBar and open <= close[1] and close >= open[1] and body > body[1]
+hammer = down1 and dnWick >= 2 * body and upWick <= body and body > 0
+invHammer = down1 and upWick >= 2 * body and dnWick <= body and body > 0
+morning = down3 and close[2] < open[2] and body[2] > avgBody[2] and body[1] < body[2] * 0.4 and bullBar and close > (open[2] + close[2]) / 2
+piercing = down1 and close[1] < open[1] and open < close[1] and close > (open[1] + close[1]) / 2 and close < open[1]
+harami = down1 and close[1] < open[1] and bullBar and open > close[1] and close < open[1]
+tweezer = down1 and close[1] < open[1] and bullBar and math.abs(low - low[1]) <= atr * 0.1
+soldiers = bullBar and close[1] > open[1] and close[2] > open[2] and close > close[1] and close[1] > close[2] and body > avgBody * 0.8 and body[1] > avgBody * 0.8 and body[2] > avgBody * 0.8 and upWick < body * 0.4
+insideUp = down2 and close[2] < open[2] and close[1] > open[1] and open[1] > close[2] and close[1] < open[2] and bullBar and close > open[2]
+outsideUp = down2 and close[2] < open[2] and close[1] > open[1] and open[1] <= close[2] and close[1] >= open[2] and bullBar and close > close[1]
+
+// ───────── PRICE ACTION AND LEVELS ─────────
+hi20 = ta.highest(high, 20)[1]
+hi50 = ta.highest(high, 50)[1]
+lo20 = ta.lowest(low, 20)[1]
+breakout20 = close > hi20
+strongClose = (close - low) / rng >= 0.7 and upWick / rng <= 0.3
+gapUp = low > high[1] and volRatio >= volMin
+
+var float brkLevel = na
+var int brkBar = na
+if barstate.isconfirmed and breakout20 and volRatio >= volMin
+    brkLevel := hi20
+    brkBar := bar_index
+retest = not na(brkBar) and bar_index - brkBar >= 2 and bar_index - brkBar <= 10 and low <= brkLevel * 1.01 and close > brkLevel and bullBar
+
+nearestAbove(array<float> lv, float px) =>
+    float r = na
+    for v in lv
+        if v > px and (na(r) or v < r)
+            r := v
+    r
+nearestBelow(array<float> lv, float px) =>
+    float s = na
+    for v in lv
+        if v < px and (na(s) or v > s)
+            s := v
+    s
+
+resLv = array.from(high[1], pwh, pmh, hi20, hi50)
+supLv = array.from(low[1], pwl, pml, lo20)
+for v in phP
+    array.push(resLv, v)
+    array.push(supLv, v)
+for v in plP
+    array.push(supLv, v)
+    array.push(resLv, v)
+resistance = nearestAbove(resLv, close)
+support = nearestBelow(supLv, close)
+
+// ───────── PATTERN SELECTION ─────────
+chartName = invHS ? "Inverse H&S" : cupHandle ? "Cup and Handle" : triBot ? "Triple Bottom" : dblBot ? "Double Bottom" : ascTri ? "Ascending Triangle" : wedge ? "Falling Wedge" : pennant ? "Bullish Pennant" : flag ? "Bullish Flag" : rect ? "Bullish Rectangle" : rounding ? "Rounding Bottom" : channel ? "Rising Channel" : breakout20 ? "20D Breakout" : ""
+candleName = morning ? "Morning Star" : soldiers ? "Three White Soldiers" : outsideUp ? "Three Outside Up" : insideUp ? "Three Inside Up" : engulf ? "Bullish Engulfing" : piercing ? "Piercing Line" : hammer ? "Hammer" : invHammer ? "Inverted Hammer" : harami ? "Bullish Harami" : tweezer ? "Tweezer Bottom" : ""
+patName = chartName != "" ? chartName : candleName != "" ? candleName : hhhl ? "HH-HL Structure" : "None"
+
+// ───────── SCORE (100) ─────────
+above = close > e20 and close > e50 and close > e100 and close > e200
+stacked = e20 > e50 and e50 > e100 and e100 > e200
+sloping = e20 > e20[5] and e50 > e50[5] and e100 > e100[5] and e200 > e200[5]
+rsiRising = rsi > rsi[3]
+x55 = ta.crossover(rsi, 55)
+x60 = ta.crossover(rsi, 60)
+emaCross = ta.crossover(e20, e50) or ta.crossover(e50, e200)
+
+sPat = chartName != "" ? 20 : candleName != "" ? 14 : hhhl ? 8 : 0
+sRsi = rsi > rsiMax ? 0 : (rsi > 50 ? 5 : 0) + (rsiRising ? 3 : 0) + (rsi >= 55 and rsi <= 70 ? 5 : 0) + (x60 or rsiDiv ? 2 : 0)
+sMa = (above ? 8 : 0) + (stacked ? 8 : 0) + (sloping ? 4 : 0)
+sVol = (volRatio >= 2 ? 11 : volRatio >= volMin ? 9 : volRatio >= 1.2 ? 4 : 0) + (accum ? 2 : 0) + (dryUp ? 2 : 0)
+sSR = (breakout20 or retest ? 8 : 0) + (strongClose ? 4 : 0) + (not na(support) and close / support - 1 <= 0.08 ? 3 : 0)
+
+// ───────── TRADE PLAN ─────────
+entry = math.round_to_mintick(high * 1.001)
+swingLow = ta.lowest(low, 10)
+invalid = na(patternLow) or patternLow < entry * (1 - maxRisk / 100) ? swingLow : math.min(patternLow, swingLow)
+stop = math.round_to_mintick(math.min(invalid - 0.25 * atr, entry - atrMult * atr))
+risk = entry - stop
+riskPct = risk / entry * 100
+t1 = entry + 2 * risk
+t2 = entry + 3 * risk
+overhead = nearestAbove(resLv, entry)
+room = na(overhead) ? 99.0 : (overhead - entry) / risk
+sRR = riskPct > maxRisk ? 0 : room >= 3 ? 15 : room >= 2 ? 12 : room >= minRoom ? 8 : 0
+score = sPat + sRsi + sMa + sVol + sSR + sRR
+
+// ───────── HARD GATES ─────────
+fails = ""
+fails += chartName == "" and candleName == "" ? "pattern, " : ""
+fails += not (rsi > 50 and rsiRising and rsi <= rsiMax) ? "RSI, " : ""
+fails += not (above and stacked and sloping) ? "EMA, " : ""
+fails += volRatio < volMin ? "volume, " : ""
+fails += not strongClose ? "weak candle, " : ""
+fails += riskPct > maxRisk ? "risk, " : ""
+fails += room < minRoom ? "resistance near, " : ""
+fails += turnover < minTurn ? "liquidity, " : ""
+fails += not mktOk ? "market, " : ""
+fails += not weeklyOk ? "weekly, " : ""
+fails += not (rsVsNifty > 0) ? "rel. strength, " : ""
+fails += not (sectorRS > 0) ? "sector, " : ""
+fails += not (adx >= adxMin and diP > diM) ? "ADX, " : ""
+fails += (close / e20 - 1) * 100 > maxExt ? "extended, " : ""
+
+isBuy = barstate.isconfirmed and score >= buyScore and fails == ""
+isWatch = barstate.isconfirmed and not isBuy and score >= watchScore
+signal = isBuy ? "BUY" : isWatch ? "WATCH" : "AVOID"
+
+// ───────── TRADE TRACKING ─────────
+var int state = 0   // 0 flat, 1 pending, 2 open
+var float tEntry = na
+var float tStop = na
+var float tT1 = na
+var float tT2 = na
+var float tTrail = na
+var int tBar = na
+var bool t1Done = false
+bool evEntry = false
+bool evStop = false
+bool evT1 = false
+bool evT2 = false
+
+if barstate.isconfirmed
+    if state == 1
+        if high >= tEntry and open <= tEntry * 1.03
+            fillPx = math.max(open, tEntry)
+            r = fillPx - tStop
+            tEntry := fillPx
+            tT1 := fillPx + 2 * r
+            tT2 := fillPx + 3 * r
+            tTrail := tStop
+            t1Done := false
+            state := 2
+            tBar := bar_index
+            evEntry := true
+        else if bar_index - tBar >= 3 or close < tStop or open > tEntry * 1.03
+            state := 0
+    if state == 2
+        if low <= tTrail
+            evStop := true
+            state := 0
+        else
+            if high >= tT1 and not t1Done
+                evT1 := true
+                t1Done := true
+            if high >= tT2
+                evT2 := true
+                state := 0
+            else
+                tTrail := math.max(tTrail, high - trailMult * atr, t1Done ? tEntry : tStop)
+    if state == 0 and isBuy and not evStop and not evT2
+        state := 1
+        tBar := bar_index
+        tEntry := entry
+        tStop := stop
+        tT1 := t1
+        tT2 := t2
+        tTrail := na
+
+// ───────── PLOTS ─────────
+plot(e20, "EMA 20", color.aqua)
+plot(e50, "EMA 50", color.orange)
+plot(e100, "EMA 100", color.purple)
+plot(e200, "EMA 200", color.red, 2)
+plot(support, "Support", color.new(color.green, 40), style = plot.style_circles)
+plot(resistance, "Resistance", color.new(color.red, 40), style = plot.style_circles)
+plot(state > 0 ? tEntry : na, "Entry", color.blue, style = plot.style_linebr)
+plot(state > 0 ? tStop : na, "Stop Loss", color.red, style = plot.style_linebr)
+plot(state == 2 ? tTrail : na, "Trailing SL", color.orange, style = plot.style_linebr)
+plot(state > 0 ? tT1 : na, "Target 1", color.green, style = plot.style_linebr)
+plot(state > 0 ? tT2 : na, "Target 2", color.teal, style = plot.style_linebr)
+plotshape(isBuy, "BUY", shape.labelup, location.belowbar, color.green, text = "BUY", textcolor = color.white)
+plotshape(isWatch, "WATCH", shape.circle, location.belowbar, color.yellow, size = size.tiny)
+
+// Columns for TradingView Pine Screener
+plot(score, "Score", display = display.data_window)
+plot(isBuy ? 2 : isWatch ? 1 : 0, "Signal code (2 BUY, 1 WATCH)", display = display.data_window)
+plot(rsi, "RSI", display = display.data_window)
+plot(volRatio, "Volume ratio", display = display.data_window)
+plot(rsVsNifty, "RS vs Nifty %", display = display.data_window)
+plot(riskPct, "Risk %", display = display.data_window)
+
+// ───────── DASHBOARD ─────────
+f(float v) =>
+    na(v) ? "-" : str.tostring(v, format.mintick)
+p(float v) =>
+    na(v) ? "-" : str.tostring(v, "#.##")
+row(table t, int i, string k, string v, color c) =>
+    table.cell(t, 0, i, k, text_color = color.white, bgcolor = color.new(color.black, 20), text_size = size.small)
+    table.cell(t, 1, i, v, text_color = color.white, bgcolor = c, text_size = size.small)
+
+if showDash and barstate.islast
+    var table d = table.new(position.top_right, 2, 24, border_width = 1)
+    base = color.new(color.gray, 30)
+    sc = signal == "BUY" ? color.green : signal == "WATCH" ? color.olive : color.maroon
+    row(d, 0, syminfo.ticker, signal + "  " + str.tostring(score) + "/100", sc)
+    row(d, 1, "Price", f(close), base)
+    row(d, 2, "Pattern", patName, base)
+    row(d, 3, "RSI / ADX", p(rsi) + " / " + p(adx) + (rsiDiv ? "  Div" : ""), base)
+    row(d, 4, "EMA 20 / 50", f(e20) + " / " + f(e50), base)
+    row(d, 5, "EMA 100 / 200", f(e100) + " / " + f(e200), base)
+    row(d, 6, "Volume ratio", p(volRatio) + "x" + (gapUp ? "  Gap-up" : "") + (accum ? "  Accum" : ""), base)
+    row(d, 7, "Delivery %", delivPct > 0 ? p(delivPct) : "n/a", base)
+    row(d, 8, "Turnover ₹ cr", p(turnover), base)
+    row(d, 9, "RS stock / sector", p(rsVsNifty) + " / " + p(sectorRS), base)
+    row(d, 10, "Support / Resist.", f(support) + " / " + f(resistance), base)
+    row(d, 11, "Prev day H / L", f(high[1]) + " / " + f(low[1]), base)
+    row(d, 12, "Prev week H / L", f(pwh) + " / " + f(pwl), base)
+    row(d, 13, "Prev month H / L", f(pmh) + " / " + f(pml), base)
+    row(d, 14, "20D / 50D high", f(hi20) + " / " + f(hi50), base)
+    row(d, 15, "Entry above", f(entry), base)
+    row(d, 16, "Stop loss", f(stop) + "  (-" + p(riskPct) + "%)", base)
+    row(d, 17, "Target 1 (1:2)", f(t1) + "  (+" + p((t1 / entry - 1) * 100) + "%)", base)
+    row(d, 18, "Target 2 (1:3)", f(t2) + "  (+" + p((t2 / entry - 1) * 100) + "%)", base)
+    row(d, 19, "Trailing SL", state == 2 ? f(tTrail) : "-", base)
+    row(d, 20, "Room to resist.", room >= 99 ? "Open" : p(room) + "R", base)
+    row(d, 21, "Score P/R/M", str.format("{0} / {1} / {2}", sPat, sRsi, sMa), base)
+    row(d, 22, "Score V/SR/RR", str.format("{0} / {1} / {2}", sVol, sSR, sRR), base)
+    row(d, 23, "Failed filters", fails == "" ? "none" : fails, base)
+
+// ───────── ALERTS (bar close only) ─────────
+alertcondition(isBuy, "BUY signal", "{{ticker}}: BUY at {{close}}")
+alertcondition(barstate.isconfirmed and (chartName != "" or candleName != ""), "Pattern confirmed", "{{ticker}}: bullish pattern")
+alertcondition(barstate.isconfirmed and breakout20, "Resistance breakout", "{{ticker}}: 20D breakout")
+alertcondition(barstate.isconfirmed and breakout20 and volRatio >= volMin, "Volume breakout", "{{ticker}}: volume breakout")
+alertcondition(barstate.isconfirmed and x55, "RSI crossed 55", "{{ticker}}: RSI crossed 55")
+alertcondition(barstate.isconfirmed and x60, "RSI crossed 60", "{{ticker}}: RSI crossed 60")
+alertcondition(barstate.isconfirmed and emaCross, "EMA bullish crossover", "{{ticker}}: EMA crossover")
+alertcondition(evEntry, "Entry triggered", "{{ticker}}: entry triggered")
+alertcondition(evStop, "Stop loss hit", "{{ticker}}: stop hit")
+alertcondition(evT1, "Target 1 hit", "{{ticker}}: T1 hit")
+alertcondition(evT2, "Target 2 hit", "{{ticker}}: T2 hit")
+
+// Single "Any alert() function call" alert covering everything
+if barstate.isconfirmed
+    msg = ""
+    msg += isBuy ? "BUY " + patName + " entry " + f(entry) + " SL " + f(stop) + " T1 " + f(t1) + " T2 " + f(t2) + "; " : ""
+    msg += evEntry ? "Entry triggered; " : ""
+    msg += evStop ? "Stop loss hit; " : ""
+    msg += evT1 ? "Target 1 hit; " : ""
+    msg += evT2 ? "Target 2 hit; " : ""
+    if msg != ""
+        alert(syminfo.ticker + ": " + msg, alert.freq_once_per_bar_close)
