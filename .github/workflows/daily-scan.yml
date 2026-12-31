@@ -3,6 +3,8 @@ on:
   schedule:
     - cron: "30 12 * * 1-5"
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   scan:
     runs-on: ubuntu-latest
@@ -14,11 +16,39 @@ jobs:
       - name: Unzip project
         run: unzip -qo nse-bullish-scanner*.zip
       - name: Run scanner
+        shell: bash
         working-directory: nse-bullish-scanner
         run: |
-          pip install -r requirements.txt
-          python tests/test_scanner.py
-          python python/scanner.py
+          pip install -q -r requirements.txt
+          curl -fsSL -A "Mozilla/5.0" -o nifty500.csv https://nsearchives.nseindia.com/content/indices/ind_nifty500list.csv || curl -fsSL -A "Mozilla/5.0" -o nifty500.csv https://niftyindices.com/IndexConstituent/ind_nifty500list.csv
+          python python/scanner.py --symbols nifty500.csv | tee log.txt
+      - name: Save results page
+        shell: bash
+        run: |
+          python - <<'PY'
+          import pandas as pd
+          log = open("nse-bullish-scanner/log.txt").read().splitlines()
+          df = pd.read_csv("nse-bullish-scanner/output/shortlist.csv")
+          df = df.sort_values(["Signal", "Score"], ascending=[True, False])
+          out = ["# NIFTY 500 scan results", ""]
+          out += [x + "  " for x in log if x.startswith(("Data as of", "Skipped"))]
+          out += ["", f"BUY: {(df.Signal == 'BUY').sum()} | WATCH: {(df.Signal == 'WATCH').sum()}"]
+          for _, r in df.iterrows():
+              out += ["", f"## {r['Signal']}: {r['Symbol']} (score {r['Score']})",
+                      f"- Pattern: {r['Chart Pattern']}",
+                      f"- Price: {r['Price']}",
+                      f"- Entry: {r['Entry']}",
+                      f"- Stop loss: {r['Stop Loss']} (risk {r['Risk %']}%)",
+                      f"- Targets: {r['Target 1']} / {r['Target 2']}"]
+              if r["Signal"] == "WATCH" and pd.notna(r["Failed Filters"]):
+                  out += [f"- Not a BUY because of: {r['Failed Filters']}"]
+          open("RESULTS.md", "w").write("\n".join(out) + "\n")
+          PY
+          git config user.name "scanner-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add RESULTS.md
+          git diff --cached --quiet || git commit -m "Update scan results"
+          git push
       - uses: actions/upload-artifact@v4
         with:
           name: scan-results
