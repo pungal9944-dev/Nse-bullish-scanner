@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>NSE Scanner</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="theme-color" content="#14213d">
+<style>
+:root{color-scheme:light dark;--bg:#eef1f6;--card:#fff;--ink:#14213d;--mute:#5d6a85;--line:#d8deea;--up:#0a7d55;--down:#c0363c;--watch:#9a6700}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1628;--card:#17223b;--ink:#eef2fb;--mute:#9aa8c7;--line:#2b3859;--up:#44d19b;--down:#ff7b80;--watch:#f2bd4b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,Roboto,sans-serif;font-variant-numeric:tabular-nums}
+header{background:#14213d;color:#fff;padding:calc(16px + env(safe-area-inset-top)) 16px 16px}
+h1{margin:0;font-size:22px}
+header p{margin:4px 0 12px;color:#b9c6e4}
+.row{display:flex;gap:8px}
+button,.btn,input{font:inherit;border-radius:10px;border:1px solid var(--line);padding:10px 12px;background:var(--card);color:var(--ink);text-decoration:none}
+header .btn,header button{background:#fff;color:#14213d;border:0;font-weight:600}
+main{padding:12px;max-width:620px;margin:auto}
+.tools{display:grid;gap:8px;margin-bottom:12px}
+.tools input{width:100%}
+.row button{flex:1}
+button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+article{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;border-left:5px solid var(--watch)}
+article.BUY{border-color:var(--up)}
+.top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+h2{margin:0;font-size:19px;overflow-wrap:anywhere}
+.sig{font-weight:700;color:var(--watch)}.BUY .sig{color:var(--up)}
+.sub,small{color:var(--mute)}
+.ladder{position:relative;height:8px;margin:14px 0 8px;border-radius:4px;background:linear-gradient(90deg,var(--down) var(--e),var(--up) var(--e))}
+.ladder i{position:absolute;top:-4px;width:3px;height:16px;background:var(--ink);margin-left:-1px}
+dl{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:0;text-align:center}
+dt{font-size:12px;color:var(--mute)}dd{margin:0;font-weight:600;font-size:14px}
+dd small{display:block;font-weight:400;font-size:12px}
+.note{margin:10px 0 0}
+.foot{display:flex;justify-content:space-between;align-items:center;margin-top:10px;gap:8px}
+.foot a{color:inherit;font-weight:600}
+details{color:var(--mute);margin:16px 0}
+</style></head><body>
+<header>
+<h1>NSE Scanner</h1>
+<p id="status" aria-live="polite">Loading results…</p>
+<div class="row">
+<a class="btn" href="https://github.com/pungal9944-dev/Nse-bullish-scanner/actions/workflows/daily-scan.yml" target="_blank" rel="noopener">Run new scan</a>
+<button id="refresh">Refresh</button>
+</div>
+</header>
+<main>
+<div class="tools">
+<div class="row" id="tabs"></div>
+<input id="q" type="search" placeholder="Search stock symbol" aria-label="Search stock symbol">
+<input id="risk" type="number" inputmode="numeric" placeholder="Money you can lose per trade (₹)" aria-label="Money you can lose per trade in rupees">
+</div>
+<div id="list"></div>
+<details id="skip"><summary>Stocks not scanned</summary><p></p></details>
+<small>A screening tool, not investment advice. Check the live price before acting.</small>
+</main>
+<script>
+const SRC='https://raw.githubusercontent.com/pungal9944-dev/Nse-bullish-scanner/main/RESULTS.md';
+const $=id=>document.getElementById(id);
+let stocks=[],tab='All';
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+function parse(md){
+  const parts=md.split(/^## /m), head=parts.shift();
+  return {date:(head.match(/Data as of (.+?)\s*$/m)||[])[1]||'unknown date',
+    skipped:(head.match(/^Skipped .+$/m)||[''])[0].trim(),
+    stocks:parts.map(p=>{
+      const t=p.match(/^(BUY|WATCH): (.+?) \(score (\d+)\)/); if(!t)return null;
+      const get=k=>(p.match(new RegExp('^- '+k+': (.+)$','m'))||[])[1]||'';
+      const tg=get('Targets').split('/').map(Number), sl=get('Stop loss').match(/([\d.]+) \(risk ([\d.]+)%/)||[];
+      return {sig:t[1],sym:t[2],score:+t[3],pattern:get('Pattern'),price:+get('Price'),entry:+get('Entry'),
+        stop:+sl[1],risk:+sl[2],t1:tg[0],t2:tg[1],why:get('Not a BUY because of').trim()};
+    }).filter(Boolean)};
+}
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const n=v=>v.toLocaleString('en-IN',{maximumFractionDigits:2});
+const pct=(v,e)=>(v>=e?'+':'')+((v/e-1)*100).toFixed(1)+'%';
+const WHY={sector:'its sector is weaker than NIFTY',volume:'volume is too low',market:'the market trend is weak',risk:'the stop loss is too far',RSI:'RSI is not in range or not rising',ADX:'the trend is not strong enough','rel strength':'it is lagging NIFTY','weak candle':'the closing candle is weak','resistance near':'resistance is too close',weekly:'the weekly trend is down',extended:'the price has run too far',liquidity:'turnover is too low',pattern:'there is no pattern',EMA:'the moving averages are not aligned'};
+function card(s){
+  const at=v=>((v-s.stop)/(s.t2-s.stop)*100).toFixed(1)+'%';
+  const risk=+$('risk').value, per=s.entry-s.stop, qty=risk>0&&per>0?Math.floor(risk/per):0;
+  const why=s.why?'Not a BUY because '+s.why.split(', ').map(w=>WHY[w]||w).join(', ')+'.':'';
+  const cell=(k,v,x)=>`<div><dt>${k}</dt><dd>${n(v)}<small>${x}</small></dd></div>`;
+  return `<article class="${s.sig}">
+  <div class="top"><h2>${esc(s.sym)}</h2><span class="sig">${s.sig} ${s.score}/100</span></div>
+  <div class="sub">${esc(s.pattern)}, last price ₹${n(s.price)}</div>
+  <div class="ladder" style="--e:${at(s.entry)}"><i style="left:${at(s.entry)}"></i><i style="left:${at(s.t1)}"></i></div>
+  <dl>${cell('Stop loss',s.stop,'-'+s.risk+'%')}${cell('Entry',s.entry,'buy above')}${cell('Target 1',s.t1,pct(s.t1,s.entry))}${cell('Target 2',s.t2,pct(s.t2,s.entry))}</dl>
+  ${why?`<p class="note">${esc(why)}</p>`:''}
+  <div class="foot"><a href="https://www.tradingview.com/chart/?symbol=NSE:${encodeURIComponent(s.sym.replace(/[&-]/g,'_'))}" target="_blank" rel="noopener">Open chart</a>
+  <small>${qty?`Quantity ${n(qty)}, costs ₹${n(Math.round(qty*s.entry))}`:''}</small></div></article>`;
+}
+function draw(){
+  const count=t=>t==='All'?stocks.length:stocks.filter(s=>s.sig===t).length;
+  $('tabs').innerHTML=['All','BUY','WATCH'].map(t=>`<button data-t="${t}" aria-pressed="${t===tab}">${t} ${count(t)}</button>`).join('');
+  const q=$('q').value.trim().toUpperCase();
+  const show=stocks.filter(s=>(tab==='All'||s.sig===tab)&&s.sym.includes(q));
+  $('list').innerHTML=show.map(card).join('')||`<p>${tab==='BUY'&&!count('BUY')?'No BUY stocks in this scan. Waiting is fine.':'No stocks match.'}</p>`;
+}
+async function load(){
+  $('status').textContent='Loading results…';
+  let md=null;
+  try{const r=await fetch(SRC+'?t='+Date.now(),{cache:'no-store'});if(!r.ok)throw 0;md=await r.text();store.set('md',md);var note=''}
+  catch(e){md=store.get('md');note=' (offline, saved copy)'}
+  if(!md){$('status').textContent='Could not load results. Check your internet and tap Refresh.';return}
+  const d=parse(md);stocks=d.stocks;
+  $('status').textContent='Prices as of '+d.date+note;
+  $('skip').querySelector('p').textContent=d.skipped||'None';
+  draw();
+}
+$('tabs').onclick=e=>{const b=e.target.closest('button');if(b){tab=b.dataset.t;draw()}};
+$('q').oninput=draw;
+$('risk').value=store.get('risk')||'';
+$('risk').oninput=()=>{store.set('risk',$('risk').value);draw()};
+$('refresh').onclick=load;
+load();
+</script></body></html>
